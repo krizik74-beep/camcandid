@@ -7,11 +7,16 @@ import {
   Image as ImageIcon,
   X,
   Film,
-  Send
+  Send,
+  ShieldCheck,
+  AlertCircle,
+  CheckCircle2,
+  Loader2
 } from 'lucide-react';
-import type { CandidEvent, CandidPhoto, FrameStyle, PhotoFilter } from '../types';
+import type { CandidEvent, FrameStyle, PhotoFilter, PhotoUploadPayload } from '../types';
 import { cameraSound } from '../utils/audio';
 import { renderFramedPhoto } from '../utils/canvas';
+import { dataUrlToBlob } from '../utils/storage';
 import confetti from 'canvas-confetti';
 
 interface CameraScreenProps {
@@ -19,8 +24,97 @@ interface CameraScreenProps {
   guestName: string;
   setGuestName: (name: string) => void;
   photosRemaining: number;
-  onPhotoSaved: (newPhoto: CandidPhoto) => Promise<void> | void;
+  onUploadPhoto: (payload: PhotoUploadPayload) => Promise<void>;
   onClose: () => void;
+}
+
+type CameraStatus = 'idle' | 'requesting' | 'active' | 'error';
+
+function getCameraErrorMessage(err: unknown): string {
+  const name = (err as DOMException)?.name;
+
+  switch (name) {
+    case 'NotAllowedError':
+    case 'SecurityError':
+      return 'Akses kamera ditolak. Izinkan kamera untuk situs ini di pengaturan browser, lalu coba lagi.';
+    case 'NotFoundError':
+    case 'DevicesNotFoundError':
+      return 'Kamera tidak ditemukan. Pastikan perangkat memiliki kamera yang terpasang dan aktif.';
+    case 'NotReadableError':
+    case 'TrackStartError':
+      return 'Kamera sedang dipakai aplikasi lain. Tutup aplikasi kamera lain, lalu coba lagi.';
+    case 'OverconstrainedError':
+    case 'ConstraintNotSatisfiedError':
+      return 'Kamera tidak mendukung pengaturan yang diminta. Coba lagi dengan pengaturan default.';
+    case 'AbortError':
+      return 'Pembukaan kamera dibatalkan. Silakan coba lagi.';
+    case 'NotSupportedError':
+    case 'TypeError':
+      return 'Browser tidak mendukung format kamera ini. Coba browser lain (Chrome/Edge terbaru) atau unggah dari galeri.';
+    default:
+      return 'Kamera tidak dapat dibuka. Periksa izin kamera di browser, lalu coba lagi.';
+  }
+}
+
+/**
+ * Buka kamera dengan strategi berlapis. Banyak laptop punya lebih dari satu
+ * perangkat kamera (mis. kamera bawaan + perangkat "hantu"/driver rusak), dan
+ * kamera default yang dipilih browser bisa gagal walau izin sudah diberikan.
+ * Karena itu, bila percobaan default gagal, kita coba tiap kamera satu per satu.
+ */
+async function acquireCameraStream(mode: 'user' | 'environment'): Promise<MediaStream> {
+  const attempts: MediaStreamConstraints[] = [
+    // "ideal" = preferensi, bukan paksaan -> tidak memicu OverconstrainedError di desktop
+    { video: { facingMode: { ideal: mode } }, audio: false },
+    { video: true, audio: false },
+  ];
+
+  let lastError: unknown = null;
+
+  for (const constraints of attempts) {
+    try {
+      return await navigator.mediaDevices.getUserMedia(constraints);
+    } catch (err) {
+      lastError = err;
+      const name = (err as DOMException)?.name;
+      // Jangan lanjut mencoba bila user benar-benar menolak izin
+      if (name === 'NotAllowedError' || name === 'PermissionDeniedError' || name === 'SecurityError') {
+        throw err;
+      }
+    }
+  }
+
+  // Percobaan terakhir: pilih deviceId kamera satu per satu secara eksplisit
+  let cameras: MediaDeviceInfo[] = [];
+  try {
+    const devices = await navigator.mediaDevices.enumerateDevices();
+    cameras = devices.filter((d) => d.kind === 'videoinput' && d.deviceId);
+    console.info(
+      '[Camera] Perangkat video terdeteksi:',
+      cameras.map((d) => `${d.label || '(tanpa nama)'} [${d.deviceId.slice(0, 8)}]`)
+    );
+  } catch (err) {
+    lastError = err;
+  }
+
+  // Dua putaran: kamera kadang masih "sibuk" sesaat setelah dilepas proses lain.
+  for (let round = 0; round < 2; round += 1) {
+    for (const cam of cameras) {
+      try {
+        return await navigator.mediaDevices.getUserMedia({
+          video: { deviceId: { exact: cam.deviceId } },
+          audio: false,
+        });
+      } catch (err) {
+        lastError = err;
+      }
+    }
+    if (round === 0) {
+      await new Promise((resolve) => setTimeout(resolve, 400));
+    }
+  }
+
+  throw lastError ?? new DOMException('Kamera tidak tersedia', 'NotFoundError');
 }
 
 export const CameraScreen: React.FC<CameraScreenProps> = ({
@@ -28,13 +122,19 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
   guestName,
   setGuestName,
   photosRemaining,
-  onPhotoSaved,
+  onUploadPhoto,
   onClose,
 }) => {
   const videoRef = useRef<HTMLVideoElement>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const streamRef = useRef<MediaStream | null>(null);
+  const requestIdRef = useRef<number>(0);
 
-  const [streamActive, setStreamActive] = useState<boolean>(false);
+  const [cameraStatus, setCameraStatus] = useState<CameraStatus>('idle');
+  const [cameraError, setCameraError] = useState<string>('');
+  const [cameraErrorDetail, setCameraErrorDetail] = useState<string>('');
+  const [isReady, setIsReady] = useState<boolean>(false);
+  const [consent, setConsent] = useState<boolean>(false);
   const [facingMode, setFacingMode] = useState<'user' | 'environment'>('environment');
   const [flashMode, setFlashMode] = useState<'off' | 'on' | 'auto'>('auto');
   const [selectedFilter, setSelectedFilter] = useState<PhotoFilter>('kodak90s');
@@ -42,6 +142,9 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
 
   const [isFlashing, setIsFlashing] = useState<boolean>(false);
   const [isProcessing, setIsProcessing] = useState<boolean>(false);
+  const [isUploading, setIsUploading] = useState<boolean>(false);
+  const [uploadError, setUploadError] = useState<string>('');
+  const [uploadSuccess, setUploadSuccess] = useState<boolean>(false);
 
   // Captured snapshot state for confirmation modal
   const [capturedRawUrl, setCapturedRawUrl] = useState<string | null>(null);
@@ -49,40 +152,96 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
   const [captionInput, setCaptionInput] = useState<string>('');
   const [tempGuestName, setTempGuestName] = useState<string>(guestName || '');
 
-  // Initialize camera stream
+  // Cleanup saat unmount / pindah halaman
   useEffect(() => {
-    let stream: MediaStream | null = null;
-
-    async function startCamera() {
-      try {
-        if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-          stream = await navigator.mediaDevices.getUserMedia({
-            video: {
-              facingMode: facingMode,
-              width: { ideal: 1920 },
-              height: { ideal: 1080 },
-            },
-            audio: false,
-          });
-          if (videoRef.current) {
-            videoRef.current.srcObject = stream;
-            setStreamActive(true);
-          }
-        }
-      } catch (err) {
-        console.warn('Camera access denied or unavailable. Fallback mode enabled.', err);
-        setStreamActive(false);
-      }
-    }
-
-    startCamera();
-
     return () => {
+      requestIdRef.current += 1;
+      const stream = streamRef.current;
+      streamRef.current = null;
       if (stream) {
         stream.getTracks().forEach((track) => track.stop());
       }
     };
-  }, [facingMode]);
+  }, []);
+
+  // getUserMedia hanya dipanggil dari aksi pengguna (tombol), bukan otomatis
+  const startCamera = async (mode: 'user' | 'environment' = facingMode) => {
+    if (!window.isSecureContext) {
+      setCameraStatus('error');
+      setCameraError(
+        'Kamera hanya bisa diakses lewat localhost atau HTTPS. Buka aplikasi di http://localhost:5173 (bukan lewat IP/LAN biasa).'
+      );
+      setCameraErrorDetail('Bukan secure context (butuh localhost/HTTPS)');
+      return;
+    }
+
+    if (!navigator.mediaDevices?.getUserMedia) {
+      setCameraStatus('error');
+      setCameraError(
+        'Browser ini tidak mendukung akses kamera. Gunakan Chrome/Edge terbaru, atau unggah foto dari galeri.'
+      );
+      setCameraErrorDetail('navigator.mediaDevices.getUserMedia tidak tersedia');
+      return;
+    }
+
+    const requestId = ++requestIdRef.current;
+
+    // Hentikan stream lama sebelum memulai yang baru (aman untuk StrictMode)
+    const existing = streamRef.current;
+    streamRef.current = null;
+    if (existing) {
+      existing.getTracks().forEach((track) => track.stop());
+    }
+    if (videoRef.current) {
+      videoRef.current.srcObject = null;
+    }
+    setIsReady(false);
+    setCameraStatus('requesting');
+    setCameraError('');
+    setCameraErrorDetail('');
+
+    try {
+      const stream = await acquireCameraStream(mode);
+
+      // Abaikan hasil async yang sudah basi (mis. StrictMode double-run / user menutup layar)
+      if (requestId !== requestIdRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      const video = videoRef.current;
+      if (!video) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      streamRef.current = stream;
+      video.srcObject = stream;
+
+      try {
+        await video.play();
+      } catch {
+        // Atribut autoPlay + muted tetap menjadi fallback
+      }
+
+      if (requestId !== requestIdRef.current) {
+        stream.getTracks().forEach((track) => track.stop());
+        return;
+      }
+
+      setCameraStatus('active');
+    } catch (err) {
+      if (requestId !== requestIdRef.current) return;
+      console.error('Gagal membuka kamera:', err);
+      const domErr = err as DOMException;
+      setCameraStatus('error');
+      setCameraError(getCameraErrorMessage(err));
+      setCameraErrorDetail(
+        `${domErr?.name || 'Error'}${domErr?.message ? `: ${domErr.message}` : ''}`
+      );
+      setIsReady(false);
+    }
+  };
 
   // Flash toggle cycle
   const toggleFlash = () => {
@@ -96,10 +255,42 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
     }
   };
 
-  // Flip camera
+  // Flip camera: hentikan stream lama, mulai ulang dengan mode baru
   const flipCamera = () => {
-    setFacingMode((prev) => (prev === 'environment' ? 'user' : 'environment'));
+    if (cameraStatus !== 'active') return;
+    const next = facingMode === 'environment' ? 'user' : 'environment';
+    setFacingMode(next);
+    void startCamera(next);
   };
+
+  // Ambil frame dari <video> lewat canvas -> Blob JPEG
+  const captureFrame = (): Promise<Blob | null> =>
+    new Promise((resolve) => {
+      const video = videoRef.current;
+      if (!video || video.videoWidth === 0 || video.readyState < 2) {
+        resolve(null);
+        return;
+      }
+
+      const canvas = document.createElement('canvas');
+      canvas.width = video.videoWidth;
+      canvas.height = video.videoHeight;
+
+      const ctx = canvas.getContext('2d');
+      if (!ctx) {
+        resolve(null);
+        return;
+      }
+
+      if (facingMode === 'user') {
+        // Mirror selfie camera
+        ctx.translate(canvas.width, 0);
+        ctx.scale(-1, 1);
+      }
+
+      ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
+      canvas.toBlob((blob) => resolve(blob), 'image/jpeg', 0.85);
+    });
 
   // Capture Photo
   const handleShutter = async () => {
@@ -108,7 +299,13 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
       return;
     }
 
+    if (cameraStatus !== 'active' || !isReady) {
+      setCameraError('Kamera belum siap. Tunggu sebentar, lalu tekan tombol jepret lagi.');
+      return;
+    }
+
     setIsProcessing(true);
+    setCameraError('');
 
     // Audio & Flash effect
     const shouldFlash = flashMode === 'on' || (flashMode === 'auto' && Math.random() > 0.4);
@@ -119,44 +316,18 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
 
     cameraSound.playShutterSound();
 
-    let rawDataUrl = '';
-
-    if (streamActive && videoRef.current) {
-      const video = videoRef.current;
-      const canvas = document.createElement('canvas');
-      canvas.width = video.videoWidth || 1280;
-      canvas.height = video.videoHeight || 720;
-      const ctx = canvas.getContext('2d');
-      if (ctx) {
-        if (facingMode === 'user') {
-          // Mirror selfie camera
-          ctx.translate(canvas.width, 0);
-          ctx.scale(-1, 1);
-        }
-        ctx.drawImage(video, 0, 0, canvas.width, canvas.height);
-        rawDataUrl = canvas.toDataURL('image/jpeg', 0.9);
-      }
-    } else {
-      // High-quality mock celebration candid photo if camera is unavailable
-      const mockPool = [
-        'https://images.unsplash.com/photo-1519741497674-611481863552?auto=format&fit=crop&w=1080&q=80',
-        'https://images.unsplash.com/photo-1465495976277-4387d4b0b4c6?auto=format&fit=crop&w=1080&q=80',
-        'https://images.unsplash.com/photo-1520854221256-17451cc331bf?auto=format&fit=crop&w=1080&q=80',
-      ];
-      rawDataUrl = mockPool[Math.floor(Math.random() * mockPool.length)];
-    }
-
-    setCapturedRawUrl(rawDataUrl);
-
-    // Advance film winding sound
-    setTimeout(() => {
-      cameraSound.playFilmAdvance();
-    }, 450);
-
-    // Render framed preview
     try {
+      const blob = await captureFrame();
+      if (!blob) {
+        throw new Error('Gagal mengambil gambar dari kamera. Pastikan kamera sudah aktif, lalu coba lagi.');
+      }
+
+      const rawUrl = URL.createObjectURL(blob);
+      setCapturedRawUrl(rawUrl);
+
+      // Render framed preview dari frame kamera
       const rendered = await renderFramedPhoto({
-        imageSrc: rawDataUrl,
+        imageSrc: rawUrl,
         frameStyle: selectedFrame,
         filter: selectedFilter,
         guestName: tempGuestName || guestName || 'Tamu Istimewa',
@@ -165,8 +336,14 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
         hashtag: currentEvent.hashtag,
       });
       setFramedPreviewUrl(rendered);
+
+      // Advance film winding sound
+      setTimeout(() => {
+        cameraSound.playFilmAdvance();
+      }, 450);
     } catch (err) {
       console.error(err);
+      setCameraError(err instanceof Error ? err.message : 'Gagal memproses foto.');
     } finally {
       setIsProcessing(false);
     }
@@ -181,19 +358,25 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
     reader.onload = async (event) => {
       const raw = event.target?.result as string;
       setCapturedRawUrl(raw);
+      setUploadError('');
       cameraSound.playShutterSound();
       cameraSound.playFilmAdvance();
 
-      const rendered = await renderFramedPhoto({
-        imageSrc: raw,
-        frameStyle: selectedFrame,
-        filter: selectedFilter,
-        guestName: tempGuestName || guestName || 'Tamu Istimewa',
-        caption: captionInput,
-        eventTitle: currentEvent.hosts || currentEvent.title,
-        hashtag: currentEvent.hashtag,
-      });
-      setFramedPreviewUrl(rendered);
+      try {
+        const rendered = await renderFramedPhoto({
+          imageSrc: raw,
+          frameStyle: selectedFrame,
+          filter: selectedFilter,
+          guestName: tempGuestName || guestName || 'Tamu Istimewa',
+          caption: captionInput,
+          eventTitle: currentEvent.hosts || currentEvent.title,
+          hashtag: currentEvent.hashtag,
+        });
+        setFramedPreviewUrl(rendered);
+      } catch (err) {
+        console.error(err);
+        setCameraError('Gagal memproses foto dari galeri. Coba pilih file lain.');
+      }
     };
     reader.readAsDataURL(file);
   };
@@ -222,29 +405,42 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
     }
   };
 
-  // Finalize and save photo
-  const handleConfirmPhoto = async () => {
-    if (!framedPreviewUrl || isProcessing) return;
+  const clearCapture = () => {
+    setFramedPreviewUrl(null);
+    if (capturedRawUrl?.startsWith('blob:')) {
+      URL.revokeObjectURL(capturedRawUrl);
+    }
+    setCapturedRawUrl(null);
+    setCaptionInput('');
+    setUploadError('');
+    setUploadSuccess(false);
+  };
 
-    setIsProcessing(true);
+  // Finalize and upload photo (multipart + consent) to Laravel
+  const handleConfirmPhoto = async () => {
+    if (!framedPreviewUrl || isUploading) return;
+
+    if (!consent) {
+      setUploadError('Persetujuan penggunaan kamera diperlukan sebelum mengirim foto.');
+      return;
+    }
+
+    setIsUploading(true);
+    setUploadError('');
+
     const finalGuestName = tempGuestName.trim() || guestName || 'Tamu Tanpa Nama';
     setGuestName(finalGuestName);
 
-    const newPhoto: CandidPhoto = {
-      id: `candid-${Date.now()}-${Math.random().toString(36).substr(2, 6)}`,
-      eventId: currentEvent.id,
-      guestName: finalGuestName,
-      photoUrl: framedPreviewUrl,
-      caption: captionInput.trim(),
-      filter: selectedFilter,
-      frameStyle: selectedFrame,
-      likes: 1,
-      likedByMe: true,
-      createdAt: new Date().toISOString(),
-    };
-
     try {
-      await onPhotoSaved(newPhoto);
+      const imageBlob = dataUrlToBlob(framedPreviewUrl);
+      await onUploadPhoto({
+        imageBlob,
+        guestName: finalGuestName,
+        caption: captionInput.trim(),
+        filter: selectedFilter,
+        frameStyle: selectedFrame,
+        consent: true,
+      });
 
       // Audio & celebratory confetti
       cameraSound.playSuccessChime();
@@ -255,14 +451,14 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
         colors: ['#D4AF37', '#8F3E22', '#24211E', '#FFFFFF'],
       });
 
-      // Reset preview
-      setCapturedRawUrl(null);
-      setFramedPreviewUrl(null);
-      setCaptionInput('');
+      setUploadSuccess(true);
+      window.setTimeout(() => {
+        clearCapture();
+      }, 2400);
     } catch (err) {
-      alert(err instanceof Error ? err.message : 'Gagal menyimpan foto ke database.');
+      setUploadError(err instanceof Error ? err.message : 'Foto gagal dikirim. Silakan coba lagi.');
     } finally {
-      setIsProcessing(false);
+      setIsUploading(false);
     }
   };
 
@@ -282,6 +478,9 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
     { id: 'editorial', label: 'Editorial' },
     { id: 'kraft', label: 'Kraft Card' },
   ];
+
+  const shutterDisabled =
+    isProcessing || !isReady || cameraStatus !== 'active' || (photosRemaining <= 0 && currentEvent.maxPhotosPerGuest > 0);
 
   return (
     <div className="min-h-[calc(100svh-4rem)] bg-[#191716] flex flex-col justify-between items-center p-3 sm:p-6 select-none relative overflow-hidden">
@@ -332,6 +531,8 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
             autoPlay
             playsInline
             muted
+            onLoadedMetadata={(e) => setIsReady(e.currentTarget.videoWidth > 0)}
+            onCanPlay={() => setIsReady(true)}
             className={`w-full h-full object-cover ${facingMode === 'user' ? 'scale-x-[-1]' : ''} ${
               selectedFilter === 'bw_noir'
                 ? 'grayscale contrast-125'
@@ -342,6 +543,88 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
                 : ''
             }`}
           />
+
+          {/* Camera Consent / Status Overlay */}
+          {cameraStatus !== 'active' && (
+            <div className="absolute inset-0 z-20 bg-black/80 backdrop-blur-sm flex flex-col items-center justify-center gap-3 p-6 text-center text-white">
+              {cameraStatus === 'requesting' ? (
+                <>
+                  <Loader2 className="w-7 h-7 animate-spin text-amber-300" />
+                  <p className="text-sm font-semibold">Membuka kamera...</p>
+                  <p className="text-[11px] text-white/60">Izinkan akses kamera bila browser meminta.</p>
+                </>
+              ) : cameraStatus === 'error' ? (
+                <>
+                  <AlertCircle className="w-8 h-8 text-rose-400" />
+                  <p className="text-sm font-semibold">Kamera tidak dapat dibuka</p>
+                  <p className="text-[11px] leading-relaxed text-white/70 max-w-[260px]">{cameraError}</p>
+                  {cameraErrorDetail && (
+                    <p className="text-[10px] font-mono break-all text-white/40 max-w-[260px]">
+                      Kode: {cameraErrorDetail}
+                    </p>
+                  )}
+                  <button
+                    onClick={() => void startCamera()}
+                    className="mt-1 px-4 py-2 rounded-full bg-[#8F3E22] hover:bg-[#78341B] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer"
+                  >
+                    <RefreshCw className="w-3.5 h-3.5" />
+                    Coba Lagi
+                  </button>
+                  {currentEvent.allowGalleryUpload && (
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="text-[11px] text-white/70 underline cursor-pointer"
+                    >
+                      atau unggah foto dari galeri
+                    </button>
+                  )}
+                </>
+              ) : (
+                <>
+                  <div className="w-12 h-12 rounded-full bg-white/10 flex items-center justify-center">
+                    <ShieldCheck className="w-6 h-6 text-emerald-300" />
+                  </div>
+                  <p className="text-sm font-semibold">Sebelum mengaktifkan kamera</p>
+                  <p className="text-[11px] leading-relaxed text-white/70 max-w-[260px]">
+                    Kamera hanya aktif setelah Anda menyetujui. Foto yang diambil akan diunggah ke galeri acara.
+                  </p>
+                  <label className="flex items-start gap-2 text-left text-[11px] text-white/80 max-w-[260px] cursor-pointer">
+                    <input
+                      type="checkbox"
+                      checked={consent}
+                      onChange={(e) => setConsent(e.target.checked)}
+                      className="mt-0.5 accent-[#8F3E22]"
+                    />
+                    <span>Saya setuju kamera diaktifkan dan foto diunggah ke galeri acara ini.</span>
+                  </label>
+                  <button
+                    onClick={() => void startCamera()}
+                    disabled={!consent}
+                    className="mt-1 px-5 py-2 rounded-full bg-[#8F3E22] hover:bg-[#78341B] text-white text-xs font-semibold flex items-center gap-1.5 cursor-pointer disabled:opacity-50 disabled:cursor-not-allowed"
+                  >
+                    <Camera className="w-3.5 h-3.5" />
+                    Aktifkan Kamera
+                  </button>
+                  {currentEvent.allowGalleryUpload && (
+                    <button
+                      onClick={() => fileInputRef.current?.click()}
+                      className="text-[11px] text-white/70 underline cursor-pointer"
+                    >
+                      atau unggah foto dari galeri
+                    </button>
+                  )}
+                </>
+              )}
+            </div>
+          )}
+
+          {/* "Kamera aktif" indicator */}
+          {cameraStatus === 'active' && isReady && (
+            <div className="absolute top-3 left-3 z-20 flex items-center gap-1.5 rounded-full bg-black/60 px-2.5 py-1 text-[10px] font-semibold text-emerald-300">
+              <span className="w-1.5 h-1.5 rounded-full bg-emerald-400 animate-pulse" />
+              Kamera aktif
+            </div>
+          )}
 
           {/* Viewfinder Target Overlay */}
           <div className="absolute inset-0 pointer-events-none p-6 flex flex-col justify-between">
@@ -369,14 +652,21 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
           </div>
 
           {/* Camera Flip Button (Inside Viewfinder) */}
-          <button
-            onClick={flipCamera}
-            className="absolute bottom-4 right-4 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md transition-transform active:scale-95 cursor-pointer z-10"
-            title="Ganti Kamera Depan/Belakang"
-          >
-            <RefreshCw className="w-4 h-4" />
-          </button>
+          {cameraStatus === 'active' && isReady && (
+            <button
+              onClick={flipCamera}
+              className="absolute bottom-4 right-4 p-2.5 rounded-full bg-black/60 hover:bg-black/80 text-white backdrop-blur-md transition-transform active:scale-95 cursor-pointer z-10"
+              title="Ganti Kamera Depan/Belakang"
+            >
+              <RefreshCw className="w-4 h-4" />
+            </button>
+          )}
         </div>
+
+        {/* Capture error banner while camera is active */}
+        {cameraError && cameraStatus === 'active' && (
+          <p className="mt-2 max-w-md text-center text-[11px] text-rose-300">{cameraError}</p>
+        )}
       </div>
 
       {/* Filter Selection Strip */}
@@ -423,11 +713,12 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
         {/* Big Shutter Button */}
         <div className="flex-1 flex justify-center">
           <button
-            disabled={isProcessing || (photosRemaining <= 0 && currentEvent.maxPhotosPerGuest > 0)}
+            disabled={shutterDisabled}
             onClick={handleShutter}
-            className={`w-20 h-20 rounded-full border-4 border-[#EAE2D5] bg-gradient-to-tr from-[#94381C] to-[#E3542C] shadow-lg active:scale-90 transition-all flex items-center justify-center cursor-pointer ${
-              isProcessing ? 'opacity-50 animate-pulse' : 'hover:scale-105'
+            className={`w-20 h-20 rounded-full border-4 border-[#EAE2D5] bg-gradient-to-tr from-[#94381C] to-[#E3542C] shadow-lg active:scale-90 transition-all flex items-center justify-center ${
+              isProcessing ? 'opacity-50 animate-pulse' : shutterDisabled ? 'opacity-40 cursor-not-allowed' : 'hover:scale-105 cursor-pointer'
             }`}
+            title={cameraStatus === 'active' ? 'Ambil Foto' : 'Aktifkan kamera dulu'}
           >
             <div className="w-14 h-14 rounded-full border-2 border-white/40 bg-white/20 flex items-center justify-center">
               <Camera className="w-7 h-7 text-white" />
@@ -457,71 +748,105 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
         <div className="fixed inset-0 z-50 bg-black/85 backdrop-blur-md flex flex-col items-center justify-center p-4 overflow-y-auto">
           <div className="w-full max-w-sm bg-[#FAF7F2] rounded-3xl p-5 shadow-2xl border border-[#E8DFD3] flex flex-col items-center text-[#24211E] animate-in fade-in zoom-in-95 duration-200">
             <div className="w-full flex items-center justify-between pb-2 mb-2 border-b border-[#E8DFD3]">
-              <span className="font-serif font-bold text-base">Hasil Jepretan Candid</span>
+              <span className="font-serif font-bold text-base">
+                {uploadSuccess ? 'Foto Terkirim' : 'Hasil Jepretan Candid'}
+              </span>
               <button
-                onClick={() => {
-                  setFramedPreviewUrl(null);
-                  setCapturedRawUrl(null);
-                }}
-                className="p-1.5 rounded-full hover:bg-black/5 text-gray-500 cursor-pointer"
+                onClick={clearCapture}
+                disabled={isUploading}
+                className="p-1.5 rounded-full hover:bg-black/5 text-gray-500 cursor-pointer disabled:opacity-40"
               >
                 <X className="w-4 h-4" />
               </button>
             </div>
 
-            {/* Framed Photo Output Preview */}
-            <div className="w-full max-h-[46svh] flex justify-center items-center my-2 overflow-hidden rounded-xl bg-black/5 p-1">
-              <img
-                src={framedPreviewUrl}
-                alt="Framed Preview"
-                className="max-h-[44svh] object-contain rounded-lg shadow-polaroid"
-              />
-            </div>
-
-            {/* Inputs: Guest Name & Caption/Wishes */}
-            <div className="w-full space-y-2.5 mt-2">
-              <div>
-                <label className="block text-[11px] font-bold text-[#6B5E4F] uppercase tracking-wide mb-1">
-                  Nama Kamu (Tamu):
-                </label>
-                <input
-                  type="text"
-                  placeholder="Contoh: Budi & Sarah"
-                  value={tempGuestName}
-                  onChange={(e) => {
-                    setTempGuestName(e.target.value);
-                    updateFramedPreview(selectedFrame, selectedFilter, captionInput, e.target.value);
-                  }}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCD1C2] bg-white focus:outline-none focus:ring-2 focus:ring-[#8F3E22]"
-                />
+            {uploadSuccess ? (
+              <div className="py-12 flex flex-col items-center gap-3 text-center">
+                <div className="w-14 h-14 rounded-full bg-emerald-50 text-emerald-600 flex items-center justify-center">
+                  <CheckCircle2 className="w-8 h-8" />
+                </div>
+                <p className="text-sm font-semibold text-[#24211E]">Foto berhasil dikirim ke galeri acara!</p>
+                <p className="text-[11px] text-[#7C6C58]">Terima kasih sudah mengabadikan momen ini.</p>
               </div>
+            ) : (
+              <>
+                {/* Framed Photo Output Preview */}
+                <div className="w-full max-h-[46svh] flex justify-center items-center my-2 overflow-hidden rounded-xl bg-black/5 p-1">
+                  <img
+                    src={framedPreviewUrl}
+                    alt="Framed Preview"
+                    className="max-h-[44svh] object-contain rounded-lg shadow-polaroid"
+                  />
+                </div>
 
-              <div>
-                <label className="block text-[11px] font-bold text-[#6B5E4F] uppercase tracking-wide mb-1">
-                  Pesan / Ucapan Singkat (opsional):
-                </label>
-                <input
-                  type="text"
-                  placeholder="Selamat berbahagia Sarah & Dimas! 🎉"
-                  value={captionInput}
-                  maxLength={75}
-                  onChange={(e) => {
-                    setCaptionInput(e.target.value);
-                    updateFramedPreview(selectedFrame, selectedFilter, e.target.value, tempGuestName);
-                  }}
-                  className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCD1C2] bg-white focus:outline-none focus:ring-2 focus:ring-[#8F3E22]"
-                />
-              </div>
+                {/* Inputs: Guest Name & Caption/Wishes */}
+                <div className="w-full space-y-2.5 mt-2">
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#6B5E4F] uppercase tracking-wide mb-1">
+                      Nama Kamu (Tamu):
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Contoh: Budi & Sarah"
+                      value={tempGuestName}
+                      onChange={(e) => {
+                        setTempGuestName(e.target.value);
+                        updateFramedPreview(selectedFrame, selectedFilter, captionInput, e.target.value);
+                      }}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCD1C2] bg-white focus:outline-none focus:ring-2 focus:ring-[#8F3E22]"
+                    />
+                  </div>
 
-              {/* Confirm / Send Button */}
-              <button
-                onClick={handleConfirmPhoto}
-                className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#8F3E22] to-[#B34D29] hover:from-[#7C361D] hover:to-[#9E4323] text-white font-semibold text-sm shadow-md flex items-center justify-center gap-2 cursor-pointer mt-3 transition-transform active:scale-98"
-              >
-                <Send className="w-4 h-4" />
-                Kirim & Tayangkan ke Galeri Acara
-              </button>
-            </div>
+                  <div>
+                    <label className="block text-[11px] font-bold text-[#6B5E4F] uppercase tracking-wide mb-1">
+                      Pesan / Ucapan Singkat (opsional):
+                    </label>
+                    <input
+                      type="text"
+                      placeholder="Selamat berbahagia Sarah & Dimas! 🎉"
+                      value={captionInput}
+                      maxLength={75}
+                      onChange={(e) => {
+                        setCaptionInput(e.target.value);
+                        updateFramedPreview(selectedFrame, selectedFilter, e.target.value, tempGuestName);
+                      }}
+                      className="w-full px-3 py-2 text-xs rounded-xl border border-[#DCD1C2] bg-white focus:outline-none focus:ring-2 focus:ring-[#8F3E22]"
+                    />
+                  </div>
+
+                  {uploadError && (
+                    <div className="flex items-start gap-1.5 rounded-xl bg-rose-50 border border-rose-200 px-3 py-2 text-[11px] text-rose-700">
+                      <AlertCircle className="w-3.5 h-3.5 mt-0.5 shrink-0" />
+                      <span>{uploadError}</span>
+                    </div>
+                  )}
+
+                  {/* Confirm / Send Button */}
+                  <button
+                    onClick={handleConfirmPhoto}
+                    disabled={isUploading}
+                    className="w-full py-3 px-4 rounded-xl bg-gradient-to-r from-[#8F3E22] to-[#B34D29] hover:from-[#7C361D] hover:to-[#9E4323] text-white font-semibold text-sm shadow-md flex items-center justify-center gap-2 cursor-pointer mt-3 transition-transform active:scale-98 disabled:opacity-60 disabled:cursor-not-allowed"
+                  >
+                    {isUploading ? (
+                      <>
+                        <Loader2 className="w-4 h-4 animate-spin" />
+                        Mengirim foto...
+                      </>
+                    ) : uploadError ? (
+                      <>
+                        <RefreshCw className="w-4 h-4" />
+                        Coba Lagi
+                      </>
+                    ) : (
+                      <>
+                        <Send className="w-4 h-4" />
+                        Kirim & Tayangkan ke Galeri Acara
+                      </>
+                    )}
+                  </button>
+                </div>
+              </>
+            )}
           </div>
         </div>
       )}

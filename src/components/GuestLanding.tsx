@@ -4,11 +4,10 @@ import {
   Heart,
   Upload,
   User,
-  Tv,
+  Share2,
   LogOut,
   ArrowRight,
-  Loader2,
-  Database
+  Loader2
 } from 'lucide-react';
 import type { CandidEvent, CandidPhoto, UserAccount } from '../types';
 
@@ -23,7 +22,7 @@ interface GuestLandingProps {
   onUpdateName: (name: string) => Promise<void>;
   onLogout: () => void;
   onOpenCamera: () => void;
-  onOpenLiveDisplay: () => void;
+  onOpenShare: () => void;
   onToggleLike: (photoId: string) => void;
   onSelectPhoto: (photo: CandidPhoto) => void;
   onFileUpload: (e: React.ChangeEvent<HTMLInputElement>) => void;
@@ -40,7 +39,7 @@ export const GuestLanding: React.FC<GuestLandingProps> = ({
   onUpdateName,
   onLogout,
   onOpenCamera,
-  onOpenLiveDisplay,
+  onOpenShare,
   onToggleLike,
   onSelectPhoto,
   onFileUpload,
@@ -358,23 +357,13 @@ export const GuestLanding: React.FC<GuestLandingProps> = ({
           )}
 
           <button
-            onClick={onOpenLiveDisplay}
+            onClick={onOpenShare}
             className="w-full py-2.5 px-3 rounded-full bg-white/80 hover:bg-white border border-[#D8C7B2] text-[#4F4132] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors cursor-pointer shadow-2xs"
           >
-            <Tv className="w-3.5 h-3.5" />
-            Layar Proyektor
+            <Share2 className="w-3.5 h-3.5" />
+            Bagikan
           </button>
         </div>
-
-        <a
-          href="/dashboard"
-          target="_blank"
-          rel="noopener noreferrer"
-          className="w-full py-2 px-3 rounded-full bg-[#24211E]/90 hover:bg-[#24211E] text-[#F5EAD8] text-xs font-medium flex items-center justify-center gap-1.5 transition-colors shadow-2xs"
-        >
-          <Database className="w-3.5 h-3.5" />
-          Buka Dashboard Database Laravel
-        </a>
       </div>
 
       {/* Event Photo Feed & Gallery Section */}

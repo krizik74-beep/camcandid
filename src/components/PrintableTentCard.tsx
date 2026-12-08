@@ -112,7 +112,7 @@ export const PrintableTentCard: React.FC<PrintableTentCardProps> = ({ currentEve
               <span className="w-5 h-5 rounded-full bg-[#EAE2D5] text-[#24211E] font-bold text-[10px] flex items-center justify-center">
                 3
               </span>
-              <span>Foto langsung tayang live di layar panggung utama! 📸</span>
+              <span>Foto langsung tampil di galeri acara! 📸</span>
             </div>
           </div>
 

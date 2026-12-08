@@ -1,5 +1,5 @@
 import React, { useState, useEffect, useCallback } from 'react';
-import type { CandidEvent, CandidPhoto, UserAccount } from './types';
+import type { CandidEvent, CandidPhoto, PhotoUploadPayload, UserAccount } from './types';
 import {
   fetchEvents,
   fetchPhotos,
@@ -7,6 +7,7 @@ import {
   enterGuestAccount,
   logoutGuestAccount,
   savePhotoToServer,
+  uploadPhotoToServer,
   togglePhotoLikeOnServer,
   deletePhotoOnServer,
   DEFAULT_EVENT
@@ -16,12 +17,12 @@ import { cameraSound } from './utils/audio';
 
 import { GuestLanding } from './components/GuestLanding';
 import { CameraScreen } from './components/CameraScreen';
-import { LiveDisplay } from './components/LiveDisplay';
 import { HostDashboard } from './components/HostDashboard';
 import { PhotoDetailModal } from './components/PhotoDetailModal';
 import { PrintableTentCard } from './components/PrintableTentCard';
+import { ShareModal } from './components/ShareModal';
 
-import { Settings, Tv, ArrowLeft, Printer, Database } from 'lucide-react';
+import { Settings, Share2, ArrowLeft, Printer } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import './App.css';
 
@@ -29,7 +30,7 @@ export function App() {
   const [events, setEvents] = useState<CandidEvent[]>([DEFAULT_EVENT]);
   const [currentEvent, setCurrentEvent] = useState<CandidEvent>(DEFAULT_EVENT);
   const [photos, setPhotos] = useState<CandidPhoto[]>([]);
-  const [currentTab, setCurrentTab] = useState<'guest' | 'camera' | 'display' | 'admin'>('guest');
+  const [currentTab, setCurrentTab] = useState<'guest' | 'camera' | 'admin'>('guest');
 
   // Authenticated Guest / User Account State (null = belum input nama)
   const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
@@ -40,6 +41,10 @@ export function App() {
   // Modals
   const [selectedPhoto, setSelectedPhoto] = useState<CandidPhoto | null>(null);
   const [showPrintCard, setShowPrintCard] = useState<boolean>(false);
+  const [showShare, setShowShare] = useState<boolean>(false);
+
+  // Link dummy untuk dibagikan ke tamu (belum di-hosting)
+  const shareLink = `https://candidcam.id/e/${currentEvent.id}`;
 
   // Initialize events & check existing user session from database
   useEffect(() => {
@@ -145,6 +150,16 @@ export function App() {
       frameStyle: newPhoto.frameStyle,
     });
 
+    setPhotos((prev) => [result.photo, ...prev]);
+    setPhotosRemaining(result.photosRemaining);
+    if (result.user) {
+      setCurrentUser(result.user);
+    }
+  };
+
+  // Handler: Upload foto kamera (multipart + consent) ke Laravel
+  const handleUploadPhoto = async (payload: PhotoUploadPayload) => {
+    const result = await uploadPhotoToServer({ ...payload, eventId: currentEvent.id });
     setPhotos((prev) => [result.photo, ...prev]);
     setPhotosRemaining(result.photosRemaining);
     if (result.user) {
@@ -267,7 +282,7 @@ export function App() {
             onUpdateName={handleUpdateName}
             onLogout={handleLogout}
             onOpenCamera={() => setCurrentTab('camera')}
-            onOpenLiveDisplay={() => setCurrentTab('display')}
+            onOpenShare={() => setShowShare(true)}
             onToggleLike={handleToggleLike}
             onSelectPhoto={(photo) => setSelectedPhoto(photo)}
             onFileUpload={handleFileUpload}
@@ -280,15 +295,7 @@ export function App() {
             guestName={guestName}
             setGuestName={setGuestName}
             photosRemaining={photosRemaining}
-            onPhotoSaved={handlePhotoSaved}
-            onClose={() => setCurrentTab('guest')}
-          />
-        )}
-
-        {currentTab === 'display' && (
-          <LiveDisplay
-            currentEvent={currentEvent}
-            photos={photos}
+            onUploadPhoto={handleUploadPhoto}
             onClose={() => setCurrentTab('guest')}
           />
         )}
@@ -318,11 +325,11 @@ export function App() {
         <div className="w-full max-w-md mx-auto py-6 text-center text-xs text-[#8C7A65] bg-[#F5EAD8]">
           <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] mb-2 px-4">
             <button
-              onClick={() => setCurrentTab('display')}
+              onClick={() => setShowShare(true)}
               className="flex items-center gap-1 hover:text-[#28211A] transition-colors cursor-pointer"
             >
-              <Tv className="w-3.5 h-3.5" />
-              Layar Proyektor
+              <Share2 className="w-3.5 h-3.5" />
+              Bagikan
             </button>
             <span>•</span>
             <button
@@ -340,16 +347,6 @@ export function App() {
               <Settings className="w-3.5 h-3.5" />
               Pengaturan
             </button>
-            <span>•</span>
-            <a
-              href="/dashboard"
-              target="_blank"
-              rel="noopener noreferrer"
-              className="flex items-center gap-1 hover:text-[#8F3E22] transition-colors"
-            >
-              <Database className="w-3.5 h-3.5" />
-              Dashboard Laravel
-            </a>
           </div>
           <p className="text-[10px] text-[#A69581]">
             Candid Cam • Diabadikan bersama oleh para tamu pesta
@@ -373,6 +370,15 @@ export function App() {
         <PrintableTentCard
           currentEvent={currentEvent}
           onClose={() => setShowPrintCard(false)}
+        />
+      )}
+
+      {/* Share Modal */}
+      {showShare && (
+        <ShareModal
+          link={shareLink}
+          eventTitle={currentEvent.hosts || currentEvent.title}
+          onClose={() => setShowShare(false)}
         />
       )}
     </div>

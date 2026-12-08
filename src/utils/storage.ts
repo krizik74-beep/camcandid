@@ -1,10 +1,13 @@
-import type { CandidEvent, CandidPhoto, GuestSession, UserAccount } from '../types';
+import type { CandidEvent, CandidPhoto, GuestSession, PhotoUploadPayload, UserAccount } from '../types';
 import QRCode from 'qrcode';
 import JSZip from 'jszip';
 
 const STORAGE_KEY_SESSION_TOKEN = 'candidsnap_session_token';
 const STORAGE_KEY_USER = 'candidsnap_user';
 const STORAGE_KEY_GUEST_PREFIX = 'candidsnap_guest_';
+
+// Base URL API. Kosong = pakai proxy Vite / origin yang sama.
+const API_BASE = (import.meta.env.VITE_API_URL ?? '').replace(/\/+$/, '');
 
 // Initial realistic fallback event
 export const DEFAULT_EVENT: CandidEvent = {
@@ -66,12 +69,48 @@ async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T>
     headers.set('X-Guest-Token', token);
   }
 
-  const response = await fetch(url, { ...options, headers });
+  const response = await fetch(`${API_BASE}${url}`, { ...options, headers });
   const data = await response.json().catch(() => ({}));
   if (!response.ok) {
     throw new Error(data.message || `Request failed (${response.status})`);
   }
   return data as T;
+}
+
+/**
+ * Upload multipart. Content-Type sengaja tidak di-set manual agar browser
+ * menulis sendiri boundary FormData.
+ */
+async function apiUpload<T>(url: string, formData: FormData): Promise<T> {
+  const token = getSessionToken();
+  const headers = new Headers({ Accept: 'application/json' });
+  if (token) {
+    headers.set('X-Guest-Token', token);
+  }
+
+  const response = await fetch(`${API_BASE}${url}`, {
+    method: 'POST',
+    body: formData,
+    headers,
+  });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    const errors = data.errors as Record<string, string[]> | undefined;
+    const firstError = errors ? Object.values(errors)[0]?.[0] : undefined;
+    throw new Error(data.message || firstError || `Upload gagal (${response.status})`);
+  }
+  return data as T;
+}
+
+export function dataUrlToBlob(dataUrl: string): Blob {
+  const [header, base64] = dataUrl.split(',');
+  const mime = /data:([^;]+)/.exec(header)?.[1] || 'image/jpeg';
+  const binary = atob(base64 || '');
+  const bytes = new Uint8Array(binary.length);
+  for (let i = 0; i < binary.length; i += 1) {
+    bytes[i] = binary.charCodeAt(i);
+  }
+  return new Blob([bytes], { type: mime });
 }
 
 // Guest Auth / Account Entry
@@ -170,6 +209,37 @@ export async function savePhotoToServer(photo: {
       }),
     }
   );
+  if (result.user) {
+    setSessionUser(result.user);
+  }
+  window.dispatchEvent(new CustomEvent('candidsnap_new_photo', { detail: result.photo }));
+  window.dispatchEvent(new Event('candidsnap_storage_updated'));
+  return result;
+}
+
+// Upload kamera: multipart ke /api/upload-photo (field "photo" + "consent")
+export async function uploadPhotoToServer(
+  payload: PhotoUploadPayload & { eventId: string }
+): Promise<{ photo: CandidPhoto; photosRemaining: number; user: UserAccount }> {
+  const formData = new FormData();
+  formData.append('photo', payload.imageBlob, `candid-${Date.now()}.jpg`);
+  formData.append('consent', payload.consent ? '1' : '0');
+  formData.append('eventId', payload.eventId);
+  formData.append('guestName', payload.guestName);
+  formData.append('caption', payload.caption ?? '');
+  formData.append('filter', payload.filter);
+  formData.append('frameStyle', payload.frameStyle);
+
+  const token = getSessionToken();
+  if (token) {
+    formData.append('sessionToken', token);
+  }
+
+  const result = await apiUpload<{ photo: CandidPhoto; photosRemaining: number; user: UserAccount }>(
+    '/api/upload-photo',
+    formData
+  );
+
   if (result.user) {
     setSessionUser(result.user);
   }

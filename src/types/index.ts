@@ -14,6 +14,15 @@ export interface UserAccount {
   createdAt?: string;
 }
 
+export interface PhotoUploadPayload {
+  imageBlob: Blob;
+  guestName: string;
+  caption?: string;
+  filter: PhotoFilter;
+  frameStyle: FrameStyle;
+  consent: boolean;
+}
+
 export interface CandidPhoto {
   id: string;
   eventId: string;

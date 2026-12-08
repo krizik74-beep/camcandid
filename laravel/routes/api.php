@@ -20,5 +20,7 @@ Route::put('/events/{id}', [EventController::class, 'update']);
 // Photos
 Route::get('/photos', [PhotoController::class, 'index']);
 Route::post('/photos', [PhotoController::class, 'store']);
+Route::post('/upload-photo', [PhotoController::class, 'upload']);
+Route::get('/photos/{id}/file', [PhotoController::class, 'showFile']);
 Route::post('/photos/{id}/like', [PhotoController::class, 'toggleLike']);
 Route::delete('/photos/{id}', [PhotoController::class, 'destroy']);

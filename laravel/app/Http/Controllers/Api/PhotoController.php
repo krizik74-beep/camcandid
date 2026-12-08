@@ -11,6 +11,7 @@ use Illuminate\Http\JsonResponse;
 use Illuminate\Http\Request;
 use Illuminate\Support\Facades\Storage;
 use Illuminate\Support\Str;
+use Symfony\Component\HttpFoundation\BinaryFileResponse;
 
 class PhotoController extends Controller
 {
@@ -45,28 +46,7 @@ class PhotoController extends Controller
         ]);
 
         $event = Event::findOrFail($validated['eventId']);
-        $token = $request->header('X-Guest-Token') ?: $request->input('sessionToken');
-
-        $user = $token ? User::where('session_token', $token)->first() : null;
-        if (!$user) {
-            $name = trim($validated['guestName']);
-            $user = User::where('event_id', $event->id)
-                ->where('role', 'guest')
-                ->whereRaw('LOWER(name) = ?', [mb_strtolower($name)])
-                ->first();
-
-            if (!$user) {
-                $user = User::create([
-                    'name' => $name,
-                    'username' => (Str::slug($name) ?: 'tamu') . '-' . Str::lower(Str::random(4)),
-                    'role' => 'guest',
-                    'event_id' => $event->id,
-                    'photos_remaining' => $event->max_photos_per_guest,
-                    'session_token' => Str::random(40),
-                    'last_active_at' => now(),
-                ]);
-            }
-        }
+        $user = $this->resolveGuestUser($request, $event, $validated['guestName']);
 
         if ($event->max_photos_per_guest > 0 && $user->photos_remaining <= 0) {
             return response()->json([
@@ -127,6 +107,129 @@ class PhotoController extends Controller
             'photosRemaining' => $user->fresh()->photos_remaining,
             'user' => $user->fresh()->toFrontendArray(),
         ], 201);
+    }
+
+    /**
+     * Upload foto hasil kamera sebagai multipart (field "photo") + consent.
+     * File disimpan di disk private (storage/app/private), bukan folder public.
+     */
+    public function upload(Request $request): JsonResponse
+    {
+        $validated = $request->validate([
+            'photo' => ['required', 'image', 'mimes:jpeg,jpg,png', 'max:5120'],
+            'consent' => ['required', 'accepted'],
+            'eventId' => ['required', 'string', 'max:64', 'exists:events,id'],
+            'guestName' => ['required', 'string', 'max:80'],
+            'caption' => ['nullable', 'string', 'max:500'],
+            'filter' => ['nullable', 'string', 'max:32'],
+            'frameStyle' => ['nullable', 'string', 'max:32'],
+            'sessionToken' => ['nullable', 'string', 'max:80'],
+        ]);
+
+        $event = Event::findOrFail($validated['eventId']);
+        $user = $this->resolveGuestUser($request, $event, $validated['guestName']);
+
+        if ($event->max_photos_per_guest > 0 && $user->photos_remaining <= 0) {
+            return response()->json([
+                'message' => 'Kuota foto kamu untuk acara ini sudah habis!',
+            ], 422);
+        }
+
+        /** @var \Illuminate\Http\UploadedFile $file */
+        $file = $request->file('photo');
+        $photoId = 'candid-' . now()->timestamp . '-' . Str::lower(Str::random(6));
+        $photoPath = $file->store("photos/{$event->id}", 'local');
+
+        if (!$photoPath) {
+            return response()->json(['message' => 'Gagal menyimpan file foto.'], 500);
+        }
+
+        $photo = Photo::create([
+            'id' => $photoId,
+            'event_id' => $event->id,
+            'user_id' => $user->id,
+            'guest_name' => trim($validated['guestName']),
+            'photo_path' => $photoPath,
+            'photo_url' => "/api/photos/{$photoId}/file",
+            'file_size' => $file->getSize(),
+            'mime' => $file->getMimeType(),
+            'consent_at' => now(),
+            'ip_address' => $request->ip(),
+            'caption' => $validated['caption'] ?? '',
+            'filter' => $validated['filter'] ?? 'kodak90s',
+            'frame_style' => $validated['frameStyle'] ?? $event->default_frame_style,
+            'likes' => 1,
+        ]);
+
+        PhotoLike::create([
+            'photo_id' => $photo->id,
+            'user_id' => $user->id,
+        ]);
+
+        if ($event->max_photos_per_guest > 0) {
+            $user->decrement('photos_remaining');
+        }
+        $user->update(['last_active_at' => now()]);
+
+        $photo->load('photoLikes');
+
+        return response()->json([
+            'photo' => $photo->toFrontendArray($user->id),
+            'photosRemaining' => $user->fresh()->photos_remaining,
+            'user' => $user->fresh()->toFrontendArray(),
+        ], 201);
+    }
+
+    /**
+     * Sajikan file foto dari disk private lewat controller.
+     */
+    public function showFile(string $id): BinaryFileResponse|JsonResponse
+    {
+        $photo = Photo::findOrFail($id);
+
+        if (!$photo->photo_path) {
+            return response()->json(['message' => 'File foto tidak ditemukan.'], 404);
+        }
+
+        $disk = Storage::disk('local');
+        if (!$disk->exists($photo->photo_path)) {
+            return response()->json(['message' => 'File foto tidak ditemukan.'], 404);
+        }
+
+        return response()->file($disk->path($photo->photo_path), [
+            'Content-Type' => $photo->mime ?: ($disk->mimeType($photo->photo_path) ?: 'image/jpeg'),
+            'Cache-Control' => 'public, max-age=31536000',
+        ]);
+    }
+
+    private function resolveGuestUser(Request $request, Event $event, string $guestName): User
+    {
+        $token = $request->header('X-Guest-Token') ?: $request->input('sessionToken');
+        $user = $token ? User::where('session_token', $token)->first() : null;
+
+        if ($user) {
+            return $user;
+        }
+
+        $name = trim($guestName);
+        $user = User::where('event_id', $event->id)
+            ->where('role', 'guest')
+            ->whereRaw('LOWER(name) = ?', [mb_strtolower($name)])
+            ->first();
+
+        if ($user) {
+            return $user;
+        }
+
+        return User::create([
+            'name' => $name,
+            'username' => (Str::slug($name) ?: 'tamu') . '-' . Str::lower(Str::random(4)),
+            'role' => 'guest',
+            'event_id' => $event->id,
+            'photos_remaining' => $event->max_photos_per_guest,
+            'session_token' => Str::random(40),
+            'last_active_at' => now(),
+        ]);
     }
 
     public function toggleLike(Request $request, string $id): JsonResponse

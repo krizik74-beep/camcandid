@@ -20,6 +20,9 @@ class Photo extends Model
         'photo_path',
         'photo_url',
         'file_size',
+        'mime',
+        'consent_at',
+        'ip_address',
         'caption',
         'filter',
         'frame_style',
@@ -31,6 +34,7 @@ class Photo extends Model
         return [
             'likes' => 'integer',
             'file_size' => 'integer',
+            'consent_at' => 'datetime',
         ];
     }
 
