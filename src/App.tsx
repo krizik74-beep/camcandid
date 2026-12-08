@@ -1,13 +1,14 @@
-import React, { useState, useEffect } from 'react';
-import type { CandidEvent, CandidPhoto } from './types';
+import React, { useState, useEffect, useCallback } from 'react';
+import type { CandidEvent, CandidPhoto, UserAccount } from './types';
 import {
-  getStoredEvents,
-  getStoredPhotos,
-  saveNewPhoto,
-  togglePhotoLike,
-  deletePhoto,
-  getGuestSession,
-  saveGuestSession,
+  fetchEvents,
+  fetchPhotos,
+  fetchCurrentUser,
+  enterGuestAccount,
+  logoutGuestAccount,
+  savePhotoToServer,
+  togglePhotoLikeOnServer,
+  deletePhotoOnServer,
   DEFAULT_EVENT
 } from './utils/storage';
 import { renderFramedPhoto } from './utils/canvas';
@@ -20,17 +21,19 @@ import { HostDashboard } from './components/HostDashboard';
 import { PhotoDetailModal } from './components/PhotoDetailModal';
 import { PrintableTentCard } from './components/PrintableTentCard';
 
-import { Settings, Tv, ArrowLeft, Printer } from 'lucide-react';
+import { Settings, Tv, ArrowLeft, Printer, Database } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import './App.css';
 
 export function App() {
-  const [events, setEvents] = useState<CandidEvent[]>([]);
+  const [events, setEvents] = useState<CandidEvent[]>([DEFAULT_EVENT]);
   const [currentEvent, setCurrentEvent] = useState<CandidEvent>(DEFAULT_EVENT);
   const [photos, setPhotos] = useState<CandidPhoto[]>([]);
   const [currentTab, setCurrentTab] = useState<'guest' | 'camera' | 'display' | 'admin'>('guest');
 
-  // Guest State
+  // Authenticated Guest / User Account State (null = belum input nama)
+  const [currentUser, setCurrentUser] = useState<UserAccount | null>(null);
+  const [isAuthLoading, setIsAuthLoading] = useState<boolean>(true);
   const [guestName, setGuestName] = useState<string>('');
   const [photosRemaining, setPhotosRemaining] = useState<number>(10);
 
@@ -38,85 +41,144 @@ export function App() {
   const [selectedPhoto, setSelectedPhoto] = useState<CandidPhoto | null>(null);
   const [showPrintCard, setShowPrintCard] = useState<boolean>(false);
 
-  // Initialize events & check URL params
+  // Initialize events & check existing user session from database
   useEffect(() => {
-    const loadedEvents = getStoredEvents();
-    setEvents(loadedEvents);
+    let mounted = true;
 
-    const urlParams = new URLSearchParams(window.location.search);
-    const candidId = urlParams.get('candidId');
-    if (candidId) {
-      const match = loadedEvents.find((e) => e.id === candidId);
-      if (match) {
-        setCurrentEvent(match);
+    async function init() {
+      const [loadedEvents, user] = await Promise.all([fetchEvents(), fetchCurrentUser()]);
+      if (!mounted) return;
+
+      setEvents(loadedEvents);
+
+      const urlParams = new URLSearchParams(window.location.search);
+      const candidId = urlParams.get('candidId');
+      const matchedEvent = candidId ? loadedEvents.find((e) => e.id === candidId) : null;
+      const activeEvent = matchedEvent || loadedEvents[0] || DEFAULT_EVENT;
+      setCurrentEvent(activeEvent);
+
+      if (user) {
+        setCurrentUser(user);
+        setGuestName(user.name);
+        setPhotosRemaining(user.photosRemaining);
+      } else {
+        setPhotosRemaining(activeEvent.maxPhotosPerGuest);
       }
-    } else {
-      setCurrentEvent(loadedEvents[0] || DEFAULT_EVENT);
+
+      setIsAuthLoading(false);
     }
+
+    init();
+    return () => {
+      mounted = false;
+    };
   }, []);
 
-  // Load photos and guest session whenever currentEvent changes
-  useEffect(() => {
-    if (!currentEvent) return;
+  // Load photos from database whenever currentEvent or currentUser changes
+  const eventId = currentEvent.id;
+  const userId = currentUser?.id;
 
-    // Photos
-    const eventPhotos = getStoredPhotos(currentEvent.id);
+  const refreshPhotos = useCallback(async () => {
+    if (!eventId) return;
+    const eventPhotos = await fetchPhotos(eventId);
     setPhotos(eventPhotos);
+  }, [eventId]);
 
-    // Guest Session
-    const session = getGuestSession(currentEvent.id, currentEvent.maxPhotosPerGuest);
-    setGuestName(session.guestName || '');
-    setPhotosRemaining(session.photosRemaining);
-  }, [currentEvent]);
+  useEffect(() => {
+    let active = true;
+    if (!eventId) return;
+    fetchPhotos(eventId).then((eventPhotos) => {
+      if (active) {
+        setPhotos(eventPhotos);
+      }
+    });
+    return () => {
+      active = false;
+    };
+  }, [eventId, userId]);
 
-  // Sync photos from local events
+  // Sync updates across tabs/components
   useEffect(() => {
     const handleStorageUpdate = () => {
-      if (currentEvent) {
-        setPhotos(getStoredPhotos(currentEvent.id));
-        setEvents(getStoredEvents());
-      }
+      refreshPhotos();
+      fetchEvents().then(setEvents);
     };
 
     window.addEventListener('candidsnap_storage_updated', handleStorageUpdate);
     return () => window.removeEventListener('candidsnap_storage_updated', handleStorageUpdate);
-  }, [currentEvent]);
+  }, [refreshPhotos]);
 
-  // Save guest session on changes
-  useEffect(() => {
-    if (!currentEvent) return;
-    saveGuestSession(currentEvent.id, {
-      guestName,
-      photosRemaining,
-      takenPhotoIds: [],
+  // Handler: Guest enters name on welcome gate -> create/login user in DB
+  const handleEnterName = async (name: string) => {
+    const { user, participantCount } = await enterGuestAccount(name, currentEvent.id);
+    setCurrentUser(user);
+    setGuestName(user.name);
+    setPhotosRemaining(user.photosRemaining);
+    setCurrentEvent((prev) => ({ ...prev, participantCount }));
+  };
+
+  // Handler: Guest updates name inside main menu
+  const handleUpdateName = async (name: string) => {
+    const { user } = await enterGuestAccount(name, currentEvent.id, currentUser?.sessionToken);
+    setCurrentUser(user);
+    setGuestName(user.name);
+  };
+
+  // Handler: Guest logs out -> back to design + name input gate
+  const handleLogout = () => {
+    logoutGuestAccount();
+    setCurrentUser(null);
+    setGuestName('');
+    setPhotosRemaining(currentEvent.maxPhotosPerGuest);
+    setCurrentTab('guest');
+  };
+
+  // Handler: Photo Saved to Laravel Database
+  const handlePhotoSaved = async (newPhoto: CandidPhoto) => {
+    const result = await savePhotoToServer({
+      id: newPhoto.id,
+      eventId: newPhoto.eventId,
+      guestName: newPhoto.guestName,
+      photoUrl: newPhoto.photoUrl,
+      caption: newPhoto.caption,
+      filter: newPhoto.filter,
+      frameStyle: newPhoto.frameStyle,
     });
-  }, [guestName, photosRemaining, currentEvent]);
 
-  // Handler: Photo Saved
-  const handlePhotoSaved = (newPhoto: CandidPhoto) => {
-    saveNewPhoto(newPhoto);
-    setPhotos((prev) => [newPhoto, ...prev]);
+    setPhotos((prev) => [result.photo, ...prev]);
+    setPhotosRemaining(result.photosRemaining);
+    if (result.user) {
+      setCurrentUser(result.user);
+    }
   };
 
   // Handler: Like Photo
-  const handleToggleLike = (photoId: string) => {
-    const result = togglePhotoLike(photoId);
-    setPhotos((prev) =>
-      prev.map((p) =>
-        p.id === photoId ? { ...p, likes: result.likes, likedByMe: result.likedByMe } : p
-      )
-    );
-    if (selectedPhoto && selectedPhoto.id === photoId) {
-      setSelectedPhoto((prev) =>
-        prev ? { ...prev, likes: result.likes, likedByMe: result.likedByMe } : null
+  const handleToggleLike = async (photoId: string) => {
+    try {
+      const result = await togglePhotoLikeOnServer(photoId);
+      setPhotos((prev) =>
+        prev.map((p) =>
+          p.id === photoId ? { ...p, likes: result.likes, likedByMe: result.likedByMe } : p
+        )
       );
+      if (selectedPhoto && selectedPhoto.id === photoId) {
+        setSelectedPhoto((prev) =>
+          prev ? { ...prev, likes: result.likes, likedByMe: result.likedByMe } : null
+        );
+      }
+    } catch (err) {
+      console.error('Failed to toggle like', err);
     }
   };
 
   // Handler: Delete Photo
-  const handleDeletePhoto = (photoId: string) => {
-    deletePhoto(photoId);
-    setPhotos((prev) => prev.filter((p) => p.id !== photoId));
+  const handleDeletePhoto = async (photoId: string) => {
+    try {
+      await deletePhotoOnServer(photoId);
+      setPhotos((prev) => prev.filter((p) => p.id !== photoId));
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Gagal menghapus foto.');
+    }
   };
 
   // Handler: File Upload from Guest Landing
@@ -158,10 +220,7 @@ export function App() {
           createdAt: new Date().toISOString(),
         };
 
-        handlePhotoSaved(newPhoto);
-        if (currentEvent.maxPhotosPerGuest > 0) {
-          setPhotosRemaining((prev) => Math.max(0, prev - 1));
-        }
+        await handlePhotoSaved(newPhoto);
 
         cameraSound.playSuccessChime();
         confetti({
@@ -172,22 +231,14 @@ export function App() {
         });
       } catch (err) {
         console.error('Failed to process image upload', err);
+        alert(err instanceof Error ? err.message : 'Gagal mengunggah foto.');
       }
     };
     reader.readAsDataURL(file);
   };
 
-  // Reset Demo Data
-  const handleResetDemo = () => {
-    if (confirm('Reset ulang data demo foto dan acara ke kondisi awal?')) {
-      localStorage.removeItem('candidsnap_events');
-      localStorage.removeItem('candidsnap_photos');
-      window.location.reload();
-    }
-  };
-
   return (
-    <div className="min-h-screen bg-white text-[#28211A] flex flex-col justify-between selection:bg-[#E2D1BD]">
+    <div className="min-h-screen bg-[#F5EAD8] text-[#28211A] flex flex-col justify-between selection:bg-[#E2D1BD]">
       {/* If in admin mode, show a clean header with a back button */}
       {currentTab === 'admin' && (
         <header className="sticky top-0 z-40 bg-[#FAF7F2]/95 backdrop-blur-md border-b border-[#E8DFD3] px-4 py-3 flex items-center justify-between">
@@ -202,15 +253,19 @@ export function App() {
         </header>
       )}
 
-      {/* Main Content Area - Headerless and authentic for the guest view */}
+      {/* Main Content Area */}
       <main className="flex-1">
         {currentTab === 'guest' && (
           <GuestLanding
             currentEvent={currentEvent}
             photos={photos}
+            currentUser={currentUser}
+            isAuthLoading={isAuthLoading}
             guestName={guestName}
-            setGuestName={setGuestName}
             photosRemaining={photosRemaining}
+            onEnterName={handleEnterName}
+            onUpdateName={handleUpdateName}
+            onLogout={handleLogout}
             onOpenCamera={() => setCurrentTab('camera')}
             onOpenLiveDisplay={() => setCurrentTab('display')}
             onToggleLike={handleToggleLike}
@@ -225,7 +280,6 @@ export function App() {
             guestName={guestName}
             setGuestName={setGuestName}
             photosRemaining={photosRemaining}
-            setPhotosRemaining={setPhotosRemaining}
             onPhotoSaved={handlePhotoSaved}
             onClose={() => setCurrentTab('guest')}
           />
@@ -244,7 +298,10 @@ export function App() {
             currentEvent={currentEvent}
             events={events}
             onSelectEvent={(ev) => setCurrentEvent(ev)}
-            onUpdateEvent={(updated) => setCurrentEvent(updated)}
+            onUpdateEvent={(updated) => {
+              setCurrentEvent(updated);
+              setEvents((prev) => prev.map((ev) => (ev.id === updated.id ? updated : ev)));
+            }}
             onCreateNewEvent={(newEv) => {
               setEvents((prev) => [newEv, ...prev]);
               setCurrentEvent(newEv);
@@ -256,10 +313,10 @@ export function App() {
         )}
       </main>
 
-      {/* Discreet Bottom Controls (Only in Guest View, subtle and unobtrusive) */}
-      {currentTab === 'guest' && (
+      {/* Bottom Controls: hanya muncul di Menu Utama setelah user input nama */}
+      {currentTab === 'guest' && currentUser !== null && (
         <div className="w-full max-w-md mx-auto py-6 text-center text-xs text-[#8C7A65] bg-[#F5EAD8]">
-          <div className="flex items-center justify-center gap-4 text-[11px] mb-2">
+          <div className="flex flex-wrap items-center justify-center gap-3 text-[11px] mb-2 px-4">
             <button
               onClick={() => setCurrentTab('display')}
               className="flex items-center gap-1 hover:text-[#28211A] transition-colors cursor-pointer"
@@ -284,12 +341,15 @@ export function App() {
               Pengaturan
             </button>
             <span>•</span>
-            <button
-              onClick={handleResetDemo}
-              className="hover:text-red-700 transition-colors cursor-pointer"
+            <a
+              href="/dashboard"
+              target="_blank"
+              rel="noopener noreferrer"
+              className="flex items-center gap-1 hover:text-[#8F3E22] transition-colors"
             >
-              Reset
-            </button>
+              <Database className="w-3.5 h-3.5" />
+              Dashboard Laravel
+            </a>
           </div>
           <p className="text-[10px] text-[#A69581]">
             Candid Cam • Diabadikan bersama oleh para tamu pesta

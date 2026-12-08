@@ -19,8 +19,7 @@ interface CameraScreenProps {
   guestName: string;
   setGuestName: (name: string) => void;
   photosRemaining: number;
-  setPhotosRemaining: React.Dispatch<React.SetStateAction<number>>;
-  onPhotoSaved: (newPhoto: CandidPhoto) => void;
+  onPhotoSaved: (newPhoto: CandidPhoto) => Promise<void> | void;
   onClose: () => void;
 }
 
@@ -29,7 +28,6 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
   guestName,
   setGuestName,
   photosRemaining,
-  setPhotosRemaining,
   onPhotoSaved,
   onClose,
 }) => {
@@ -225,9 +223,10 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
   };
 
   // Finalize and save photo
-  const handleConfirmPhoto = () => {
-    if (!framedPreviewUrl) return;
+  const handleConfirmPhoto = async () => {
+    if (!framedPreviewUrl || isProcessing) return;
 
+    setIsProcessing(true);
     const finalGuestName = tempGuestName.trim() || guestName || 'Tamu Tanpa Nama';
     setGuestName(finalGuestName);
 
@@ -244,26 +243,27 @@ export const CameraScreen: React.FC<CameraScreenProps> = ({
       createdAt: new Date().toISOString(),
     };
 
-    onPhotoSaved(newPhoto);
+    try {
+      await onPhotoSaved(newPhoto);
 
-    // Decrement quota
-    if (currentEvent.maxPhotosPerGuest > 0) {
-      setPhotosRemaining((prev) => Math.max(0, prev - 1));
+      // Audio & celebratory confetti
+      cameraSound.playSuccessChime();
+      confetti({
+        particleCount: 80,
+        spread: 70,
+        origin: { y: 0.6 },
+        colors: ['#D4AF37', '#8F3E22', '#24211E', '#FFFFFF'],
+      });
+
+      // Reset preview
+      setCapturedRawUrl(null);
+      setFramedPreviewUrl(null);
+      setCaptionInput('');
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Gagal menyimpan foto ke database.');
+    } finally {
+      setIsProcessing(false);
     }
-
-    // Audio & celebratory confetti
-    cameraSound.playSuccessChime();
-    confetti({
-      particleCount: 80,
-      spread: 70,
-      origin: { y: 0.6 },
-      colors: ['#D4AF37', '#8F3E22', '#24211E', '#FFFFFF'],
-    });
-
-    // Reset preview
-    setCapturedRawUrl(null);
-    setFramedPreviewUrl(null);
-    setCaptionInput('');
   };
 
   const filters: { id: PhotoFilter; label: string; tone: string }[] = [

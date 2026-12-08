@@ -230,7 +230,7 @@ export const LiveDisplay: React.FC<LiveDisplayProps> = ({ currentEvent, photos, 
                 <img
                   src={p.photoUrl}
                   alt={p.caption || 'Grid item'}
-                  className="w-full aspect-[4/5] object-cover rounded-xl"
+                  className="w-full aspect-[3/4] object-cover rounded-xl"
                 />
                 <div className="mt-2 text-xs font-semibold truncate">{p.guestName}</div>
                 {p.caption && (

@@ -6,10 +6,11 @@ import {
   Plus,
   Check,
   Sparkles,
-  ShieldCheck
+  ShieldCheck,
+  Database
 } from 'lucide-react';
 import type { CandidEvent, CandidPhoto, FrameStyle } from '../types';
-import { saveEvent, downloadAllPhotosAsZip } from '../utils/storage';
+import { saveEventOnServer, createEventOnServer, downloadAllPhotosAsZip } from '../utils/storage';
 
 interface HostDashboardProps {
   currentEvent: CandidEvent;
@@ -43,44 +44,52 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
   const [newEventDate, setNewEventDate] = useState<string>('');
   const [newEventVenue, setNewEventVenue] = useState<string>('');
 
-  const handleSaveSettings = (e: React.FormEvent) => {
+  const handleSaveSettings = async (e: React.FormEvent) => {
     e.preventDefault();
-    saveEvent(formData);
-    onUpdateEvent(formData);
-    setSaveSuccess(true);
-    setTimeout(() => setSaveSuccess(false), 3000);
+    try {
+      const updated = await saveEventOnServer(formData);
+      onUpdateEvent(updated);
+      setFormData(updated);
+      setSaveSuccess(true);
+      setTimeout(() => setSaveSuccess(false), 3000);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Gagal menyimpan perubahan acara.');
+    }
   };
 
   const handleExportZip = async () => {
     setIsExporting(true);
     try {
-      await downloadAllPhotosAsZip(currentEvent.id, currentEvent.hosts || currentEvent.title);
+      await downloadAllPhotosAsZip(currentEvent.id, currentEvent.hosts || currentEvent.title, photos);
     } finally {
       setIsExporting(false);
     }
   };
 
-  const handleCreateEventSubmit = (e: React.FormEvent) => {
+  const handleCreateEventSubmit = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!newEventHosts.trim()) return;
 
-    const newEv: CandidEvent = {
-      id: `ev-${Date.now()}-${Math.random().toString(36).substring(2, 7)}`,
-      title: newEventTitle.trim() || 'The Wedding Celebration',
-      hosts: newEventHosts.trim(),
-      date: newEventDate.trim() || new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }),
-      venue: newEventVenue.trim() || 'Grand Ballroom, Jakarta',
-      description: 'Abadikan momen tak terlupakan bersama kami!',
-      hashtag: `#${newEventHosts.replace(/[^a-zA-Z0-9]/g, '')}`,
-      maxPhotosPerGuest: 10,
-      allowGalleryUpload: true,
-      defaultFrameStyle: 'polaroid',
-      frameCaption: `${newEventHosts} • ${newEventDate}`,
-    };
+    try {
+      const newEv = await createEventOnServer({
+        title: newEventTitle.trim() || 'The Wedding Celebration',
+        hosts: newEventHosts.trim(),
+        date: newEventDate.trim() || new Date().toLocaleDateString('id-ID', { day: 'numeric', month: 'long', year: 'numeric' }),
+        venue: newEventVenue.trim() || 'Grand Ballroom, Jakarta',
+        description: 'Abadikan momen tak terlupakan bersama kami!',
+        hashtag: `#${newEventHosts.replace(/[^a-zA-Z0-9]/g, '')}`,
+        maxPhotosPerGuest: 10,
+        allowGalleryUpload: true,
+        defaultFrameStyle: 'polaroid',
+        frameCaption: `${newEventHosts} • ${newEventDate}`,
+      });
 
-    onCreateNewEvent(newEv);
-    setShowNewEventModal(false);
-    setFormData(newEv);
+      onCreateNewEvent(newEv);
+      setShowNewEventModal(false);
+      setFormData(newEv);
+    } catch (err) {
+      alert(err instanceof Error ? err.message : 'Gagal membuat acara baru.');
+    }
   };
 
   return (
@@ -133,6 +142,16 @@ export const HostDashboard: React.FC<HostDashboardProps> = ({
             <Printer className="w-4 h-4" />
             Cetak Kartu Meja QR
           </button>
+
+          <a
+            href="/dashboard"
+            target="_blank"
+            rel="noopener noreferrer"
+            className="flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-white border border-[#DCD1C2] hover:bg-[#FAF7F2] text-[#24211E] text-xs font-semibold shadow-sm transition-all"
+          >
+            <Database className="w-4 h-4 text-[#8F3E22]" />
+            Dashboard Laravel
+          </a>
         </div>
       </div>
 

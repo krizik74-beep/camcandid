@@ -2,11 +2,24 @@ export type FrameStyle = 'polaroid' | 'film35mm' | 'editorial' | 'gold_luxury' |
 
 export type PhotoFilter = 'normal' | 'kodak90s' | 'fuji_clean' | 'bw_noir' | 'golden_hour' | 'vintage_warm';
 
+export interface UserAccount {
+  id: number;
+  name: string;
+  username: string;
+  role: 'guest' | 'host' | 'admin';
+  eventId: string | null;
+  photosRemaining: number;
+  sessionToken: string;
+  lastActiveAt?: string;
+  createdAt?: string;
+}
+
 export interface CandidPhoto {
   id: string;
   eventId: string;
+  userId?: number | null;
   guestName: string;
-  photoUrl: string; // Base64 or URL
+  photoUrl: string; // Server storage URL or Base64/external URL
   caption?: string;
   filter: PhotoFilter;
   frameStyle: FrameStyle;
@@ -18,17 +31,18 @@ export interface CandidPhoto {
 export interface CandidEvent {
   id: string;
   title: string;
-  hosts: string; // e.g. "Sarah & Dimas"
-  date: string; // e.g. "2026-11-28"
-  venue: string; // e.g. "The Glasshouse Ballroom, Jakarta"
+  hosts: string; // e.g. "Dimas & Devi"
+  date: string; // e.g. "28 November 2026"
+  venue: string; // e.g. "Plataran Hutan Kota, Jakarta"
   description: string;
   hashtag: string;
   maxPhotosPerGuest: number; // e.g. 10 or 0 for unlimited
   allowGalleryUpload: boolean;
   defaultFrameStyle: FrameStyle;
-  frameCaption: string; // e.g. "Sarah & Dimas • 28.11.2026"
+  frameCaption: string; // e.g. "Dimas & Devi • 28.11.2026"
   passcode?: string;
   coverImage?: string;
+  participantCount?: number;
 }
 
 export interface GuestSession {

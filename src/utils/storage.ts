@@ -1,12 +1,12 @@
-import type { CandidEvent, CandidPhoto, GuestSession } from '../types';
+import type { CandidEvent, CandidPhoto, GuestSession, UserAccount } from '../types';
 import QRCode from 'qrcode';
 import JSZip from 'jszip';
 
-const STORAGE_KEY_EVENTS = 'candidsnap_events';
-const STORAGE_KEY_PHOTOS = 'candidsnap_photos';
+const STORAGE_KEY_SESSION_TOKEN = 'candidsnap_session_token';
+const STORAGE_KEY_USER = 'candidsnap_user';
 const STORAGE_KEY_GUEST_PREFIX = 'candidsnap_guest_';
 
-// Initial realistic seed event
+// Initial realistic fallback event
 export const DEFAULT_EVENT: CandidEvent = {
   id: '01a0bbd0-8124-701f-9aa2-e7d3eca1df95',
   title: 'The Wedding of',
@@ -20,227 +20,192 @@ export const DEFAULT_EVENT: CandidEvent = {
   defaultFrameStyle: 'polaroid',
   frameCaption: 'Dimas & Devi • 28.11.2026',
   coverImage: '/dimas_devi_clean.jpg',
+  participantCount: 5,
 };
 
-// Seed gallery photos with high-quality candid celebration pictures
-export const INITIAL_PHOTOS: CandidPhoto[] = [
-  {
-    id: 'p-1',
-    eventId: DEFAULT_EVENT.id,
-    guestName: 'Bima & Tania',
-    photoUrl: 'https://images.unsplash.com/photo-1511285560929-80b456fea0bc?auto=format&fit=crop&w=800&q=80',
-    caption: 'Happy wedding Sarah & Dimas! Dansa pertama kalian romantis banget 🥺✨',
-    filter: 'kodak90s',
-    frameStyle: 'polaroid',
-    likes: 24,
-    likedByMe: false,
-    createdAt: new Date(Date.now() - 45 * 60 * 1000).toISOString(),
-  },
-  {
-    id: 'p-2',
-    eventId: DEFAULT_EVENT.id,
-    guestName: 'Geng Meja 4',
-    photoUrl: 'https://images.unsplash.com/photo-1520854221256-17451cc331bf?auto=format&fit=crop&w=800&q=80',
-    caption: 'Cheers to the newly weds! Makanan dessert-nya juara!',
-    filter: 'golden_hour',
-    frameStyle: 'film35mm',
-    likes: 19,
-    likedByMe: true,
-    createdAt: new Date(Date.now() - 32 * 60 * 1000).toISOString(),
-  },
-  {
-    id: 'p-3',
-    eventId: DEFAULT_EVENT.id,
-    guestName: 'Jessica Anastasia',
-    photoUrl: 'https://images.unsplash.com/photo-1544077960-604201fe74bc?auto=format&fit=crop&w=800&q=80',
-    caption: 'Sarah cantik banget ya ampun dress-nya beneran timeless!',
-    filter: 'fuji_clean',
-    frameStyle: 'editorial',
-    likes: 31,
-    likedByMe: false,
-    createdAt: new Date(Date.now() - 20 * 60 * 1000).toISOString(),
-  },
-  {
-    id: 'p-4',
-    eventId: DEFAULT_EVENT.id,
-    guestName: 'Reza Pratama',
-    photoUrl: 'https://images.unsplash.com/photo-1583939003579-730e3918a45a?auto=format&fit=crop&w=800&q=80',
-    caption: 'Dimas waktu lempar bunga tegang tapi seru pol haha!',
-    filter: 'vintage_warm',
-    frameStyle: 'polaroid',
-    likes: 15,
-    likedByMe: false,
-    createdAt: new Date(Date.now() - 10 * 60 * 1000).toISOString(),
-  },
-  {
-    id: 'p-5',
-    eventId: DEFAULT_EVENT.id,
-    guestName: 'Uncle Hendra & Auntie',
-    photoUrl: 'https://images.unsplash.com/photo-1532712938310-34cb3982ef74?auto=format&fit=crop&w=800&q=80',
-    caption: 'Semoga langgeng hingga kakek nenek dan dilimpahi kebahagiaan.',
-    filter: 'bw_noir',
-    frameStyle: 'gold_luxury',
-    likes: 27,
-    likedByMe: false,
-    createdAt: new Date(Date.now() - 5 * 60 * 1000).toISOString(),
-  },
-];
-
-// Load Events
-export function getStoredEvents(): CandidEvent[] {
+function getSessionToken(): string | null {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_EVENTS);
-    if (!raw) {
-      localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify([DEFAULT_EVENT]));
-      return [DEFAULT_EVENT];
+    return localStorage.getItem(STORAGE_KEY_SESSION_TOKEN);
+  } catch {
+    return null;
+  }
+}
+
+function setSessionUser(user: UserAccount | null) {
+  try {
+    if (user) {
+      localStorage.setItem(STORAGE_KEY_SESSION_TOKEN, user.sessionToken);
+      localStorage.setItem(STORAGE_KEY_USER, JSON.stringify(user));
+    } else {
+      localStorage.removeItem(STORAGE_KEY_SESSION_TOKEN);
+      localStorage.removeItem(STORAGE_KEY_USER);
     }
-    const parsed: unknown = JSON.parse(raw);
-    if (!Array.isArray(parsed)) {
-      throw new Error('Invalid events data');
+  } catch {
+    // ignore storage errors
+  }
+}
+
+export function getCachedUser(): UserAccount | null {
+  try {
+    const raw = localStorage.getItem(STORAGE_KEY_USER);
+    if (!raw) return null;
+    return JSON.parse(raw) as UserAccount;
+  } catch {
+    return null;
+  }
+}
+
+async function apiRequest<T>(url: string, options: RequestInit = {}): Promise<T> {
+  const token = getSessionToken();
+  const headers = new Headers(options.headers || {});
+  if (!headers.has('Content-Type') && !(options.body instanceof FormData)) {
+    headers.set('Content-Type', 'application/json');
+  }
+  headers.set('Accept', 'application/json');
+  if (token) {
+    headers.set('X-Guest-Token', token);
+  }
+
+  const response = await fetch(url, { ...options, headers });
+  const data = await response.json().catch(() => ({}));
+  if (!response.ok) {
+    throw new Error(data.message || `Request failed (${response.status})`);
+  }
+  return data as T;
+}
+
+// Guest Auth / Account Entry
+export async function enterGuestAccount(
+  name: string,
+  eventId?: string,
+  existingToken?: string | null
+): Promise<{ user: UserAccount; participantCount: number }> {
+  const result = await apiRequest<{ user: UserAccount; participantCount: number }>('/api/users/enter', {
+    method: 'POST',
+    body: JSON.stringify({
+      name: name.trim(),
+      eventId,
+      sessionToken: existingToken || undefined,
+    }),
+  });
+  setSessionUser(result.user);
+  return result;
+}
+
+export async function fetchCurrentUser(): Promise<UserAccount | null> {
+  const token = getSessionToken();
+  if (!token) return null;
+  try {
+    const result = await apiRequest<{ user: UserAccount | null }>('/api/users/me');
+    if (result.user) {
+      setSessionUser(result.user);
+      return result.user;
     }
-    const events = parsed.filter(
-      (event): event is CandidEvent => Boolean(event) && typeof event === 'object' && typeof (event as CandidEvent).id === 'string'
-    );
-    if (!events.find((e) => e.id === DEFAULT_EVENT.id)) {
-      events.unshift(DEFAULT_EVENT);
-      localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(events));
-    }
-    return events.length > 0 ? events : [DEFAULT_EVENT];
+    setSessionUser(null);
+    return null;
+  } catch {
+    return getCachedUser();
+  }
+}
+
+export function logoutGuestAccount() {
+  setSessionUser(null);
+}
+
+// Events API
+export async function fetchEvents(): Promise<CandidEvent[]> {
+  try {
+    const result = await apiRequest<{ events: CandidEvent[] }>('/api/events');
+    return result.events.length > 0 ? result.events : [DEFAULT_EVENT];
   } catch (err) {
-    console.error('Failed to get events from storage', err);
-    try {
-      localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify([DEFAULT_EVENT]));
-    } catch {
-      // storage unavailable — fall back to in-memory data
-    }
+    console.error('Failed to fetch events from API', err);
     return [DEFAULT_EVENT];
   }
 }
 
-export function saveEvent(event: CandidEvent) {
-  const events = getStoredEvents();
-  const index = events.findIndex((e) => e.id === event.id);
-  if (index >= 0) {
-    events[index] = event;
-  } else {
-    events.unshift(event);
-  }
-  localStorage.setItem(STORAGE_KEY_EVENTS, JSON.stringify(events));
-  window.dispatchEvent(new Event('candidsnap_storage_updated'));
+export async function createEventOnServer(event: Partial<CandidEvent>): Promise<CandidEvent> {
+  const result = await apiRequest<{ event: CandidEvent }>('/api/events', {
+    method: 'POST',
+    body: JSON.stringify(event),
+  });
+  return result.event;
 }
 
-export function getEventById(id: string): CandidEvent | undefined {
-  const events = getStoredEvents();
-  return events.find((e) => e.id === id) || events[0];
+export async function saveEventOnServer(event: CandidEvent): Promise<CandidEvent> {
+  const result = await apiRequest<{ event: CandidEvent }>(`/api/events/${event.id}`, {
+    method: 'PUT',
+    body: JSON.stringify(event),
+  });
+  return result.event;
 }
 
-// Load Photos
-export function getStoredPhotos(eventId?: string): CandidPhoto[] {
+// Photos API
+export async function fetchPhotos(eventId?: string): Promise<CandidPhoto[]> {
   try {
-    const raw = localStorage.getItem(STORAGE_KEY_PHOTOS);
-    let photos: CandidPhoto[] = [];
-    if (!raw) {
-      photos = INITIAL_PHOTOS;
-      localStorage.setItem(STORAGE_KEY_PHOTOS, JSON.stringify(photos));
-    } else {
-      const parsed: unknown = JSON.parse(raw);
-      if (!Array.isArray(parsed)) {
-        throw new Error('Invalid photos data');
-      }
-      photos = parsed.filter(
-        (photo): photo is CandidPhoto =>
-          Boolean(photo) && typeof photo === 'object' && typeof (photo as CandidPhoto).id === 'string'
-      );
-    }
-    if (eventId) {
-      return photos.filter((p) => p.eventId === eventId);
-    }
-    return photos;
+    const query = eventId ? `?eventId=${encodeURIComponent(eventId)}` : '';
+    const result = await apiRequest<{ photos: CandidPhoto[] }>(`/api/photos${query}`);
+    return result.photos;
   } catch (err) {
-    console.error('Failed to get photos', err);
-    try {
-      localStorage.setItem(STORAGE_KEY_PHOTOS, JSON.stringify(INITIAL_PHOTOS));
-    } catch {
-      // storage unavailable — fall back to in-memory data
-    }
-    return INITIAL_PHOTOS;
+    console.error('Failed to fetch photos from API', err);
+    return [];
   }
 }
 
-export function saveNewPhoto(photo: CandidPhoto) {
-  const photos = getStoredPhotos();
-  photos.unshift(photo);
-  localStorage.setItem(STORAGE_KEY_PHOTOS, JSON.stringify(photos));
+export async function savePhotoToServer(photo: {
+  id?: string;
+  eventId: string;
+  guestName: string;
+  photoUrl: string;
+  caption?: string;
+  filter: string;
+  frameStyle: string;
+}): Promise<{ photo: CandidPhoto; photosRemaining: number; user: UserAccount }> {
+  const result = await apiRequest<{ photo: CandidPhoto; photosRemaining: number; user: UserAccount }>(
+    '/api/photos',
+    {
+      method: 'POST',
+      body: JSON.stringify({
+        ...photo,
+        sessionToken: getSessionToken(),
+      }),
+    }
+  );
+  if (result.user) {
+    setSessionUser(result.user);
+  }
+  window.dispatchEvent(new CustomEvent('candidsnap_new_photo', { detail: result.photo }));
+  window.dispatchEvent(new Event('candidsnap_storage_updated'));
+  return result;
+}
 
-  // Trigger cross-component and multi-tab reactive update
-  window.dispatchEvent(new CustomEvent('candidsnap_new_photo', { detail: photo }));
+export async function togglePhotoLikeOnServer(
+  photoId: string
+): Promise<{ likes: number; likedByMe: boolean }> {
+  return apiRequest<{ likes: number; likedByMe: boolean }>(`/api/photos/${photoId}/like`, {
+    method: 'POST',
+    body: JSON.stringify({ sessionToken: getSessionToken() }),
+  });
+}
+
+export async function deletePhotoOnServer(photoId: string): Promise<void> {
+  await apiRequest<{ deleted: boolean }>(`/api/photos/${photoId}`, {
+    method: 'DELETE',
+  });
   window.dispatchEvent(new Event('candidsnap_storage_updated'));
 }
 
-export function togglePhotoLike(photoId: string): { likes: number; likedByMe: boolean } {
-  const photos = getStoredPhotos();
-  const photo = photos.find((p) => p.id === photoId);
-  if (!photo) return { likes: 0, likedByMe: false };
-
-  photo.likedByMe = !photo.likedByMe;
-  photo.likes += photo.likedByMe ? 1 : -1;
-  localStorage.setItem(STORAGE_KEY_PHOTOS, JSON.stringify(photos));
-  window.dispatchEvent(new Event('candidsnap_storage_updated'));
-
-  return { likes: photo.likes, likedByMe: photo.likedByMe };
-}
-
-export function deletePhoto(photoId: string) {
-  const photos = getStoredPhotos();
-  const filtered = photos.filter((p) => p.id !== photoId);
-  localStorage.setItem(STORAGE_KEY_PHOTOS, JSON.stringify(filtered));
-  window.dispatchEvent(new Event('candidsnap_storage_updated'));
-}
-
-// Guest Session (Quota & Name)
+// Legacy local guest session helper (fallback compatibility)
 export function getGuestSession(eventId: string, defaultQuota = 10): GuestSession {
-  const fallback: GuestSession = {
-    guestName: '',
-    photosRemaining: defaultQuota,
-    takenPhotoIds: [],
-  };
   const key = `${STORAGE_KEY_GUEST_PREFIX}${eventId}`;
-
   try {
     const raw = localStorage.getItem(key);
     if (raw) {
-      const parsed: unknown = JSON.parse(raw);
-      if (parsed && typeof parsed === 'object' && !Array.isArray(parsed)) {
-        const data = parsed as Partial<GuestSession>;
-        const session: GuestSession = {
-          guestName: typeof data.guestName === 'string' ? data.guestName : '',
-          photosRemaining:
-            typeof data.photosRemaining === 'number' && Number.isFinite(data.photosRemaining)
-              ? Math.max(0, data.photosRemaining)
-              : defaultQuota,
-          takenPhotoIds: Array.isArray(data.takenPhotoIds)
-            ? data.takenPhotoIds.filter((id): id is string => typeof id === 'string')
-            : [],
-        };
-        return session;
-      }
-      console.warn('Invalid guest session data, resetting to default');
+      return JSON.parse(raw) as GuestSession;
     }
-    localStorage.setItem(key, JSON.stringify(fallback));
-  } catch (err) {
-    console.error('Failed to get guest session', err);
+  } catch {
+    // ignore
   }
-
-  return fallback;
-}
-
-export function saveGuestSession(eventId: string, session: GuestSession) {
-  try {
-    const key = `${STORAGE_KEY_GUEST_PREFIX}${eventId}`;
-    localStorage.setItem(key, JSON.stringify(session));
-  } catch (err) {
-    console.error('Failed to save guest session', err);
-  }
+  return { guestName: '', photosRemaining: defaultQuota, takenPhotoIds: [] };
 }
 
 // QR Code Generator
@@ -263,8 +228,8 @@ export async function generateEventQRCode(eventId: string): Promise<string> {
 }
 
 // Bulk ZIP Downloader for Host
-export async function downloadAllPhotosAsZip(eventId: string, eventTitle: string) {
-  const photos = getStoredPhotos(eventId);
+export async function downloadAllPhotosAsZip(eventId: string, eventTitle: string, photosList?: CandidPhoto[]) {
+  const photos = photosList ?? (await fetchPhotos(eventId));
   if (photos.length === 0) {
     alert('Belum ada foto yang diambil tamu untuk acara ini.');
     return;
@@ -276,13 +241,11 @@ export async function downloadAllPhotosAsZip(eventId: string, eventTitle: string
   for (let i = 0; i < photos.length; i++) {
     const p = photos[i];
     try {
-      // If base64 data url
       if (p.photoUrl.startsWith('data:image')) {
         const base64Data = p.photoUrl.split(',')[1];
         const filename = `${i + 1}_${p.guestName.replace(/[^a-zA-Z0-9]/g, '_')}_${p.id}.jpg`;
         folder?.file(filename, base64Data, { base64: true });
       } else {
-        // Fetch external image
         const resp = await fetch(p.photoUrl);
         const blob = await resp.blob();
         const filename = `${i + 1}_${p.guestName.replace(/[^a-zA-Z0-9]/g, '_')}_${p.id}.jpg`;
